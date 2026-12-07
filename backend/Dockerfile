@@ -28,14 +28,21 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends google-chrome-stable; \
     rm -rf /var/lib/apt/lists/*
 
-# Copy only the Node runtime and the pinned Lighthouse CLI from the Node stage.
+# Copy Node and the complete globally installed Lighthouse dependency tree.
 COPY --from=lighthouse-cli /usr/local/bin/node /usr/local/bin/node
-COPY --from=lighthouse-cli /usr/local/bin/lighthouse /usr/local/bin/lighthouse
-COPY --from=lighthouse-cli /usr/local/lib/node_modules/lighthouse /usr/local/lib/node_modules/lighthouse
+COPY --from=lighthouse-cli /usr/local/lib/node_modules /usr/local/lib/node_modules
+
+# Avoid npm's stage-specific launcher path; invoke Lighthouse from its installed package.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'exec /usr/local/bin/node /usr/local/lib/node_modules/lighthouse/cli/index.js "$@"' \
+    > /usr/local/bin/lighthouse \
+    && chmod 0755 /usr/local/bin/lighthouse
 
 RUN python --version \
     && node --version \
     && lighthouse --version \
+    && lighthouse --help >/dev/null \
     && google-chrome --version
 
 COPY requirements.txt /app/requirements.txt

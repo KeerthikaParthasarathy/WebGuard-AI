@@ -1,0 +1,215 @@
+name: Backend Docker Verification
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-docker-verify.yml"
+  push:
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-docker-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-docker-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-backend-image:
+    name: Build and verify backend image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: webguard_ci
+          POSTGRES_USER: webguard_ci
+          POSTGRES_PASSWORD: webguard_ci_ephemeral
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U webguard_ci -d webguard_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      IMAGE_NAME: webguard-backend:ci
+      DATABASE_URL: postgresql://webguard_ci:webguard_ci_ephemeral@127.0.0.1:5432/webguard_ci?sslmode=disable
+      SECRET_KEY: github-actions-only-placeholder-key-with-more-than-fifty-characters
+      DEBUG: "False"
+      ALLOWED_HOSTS: 127.0.0.1,localhost
+      DB_SSL_REQUIRE: "false"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build backend Docker image
+        run: docker build --pull --tag "$IMAGE_NAME" ./backend
+
+      - name: Verify runtime versions in the image
+        run: |
+          docker run --rm --entrypoint sh "$IMAGE_NAME" -ec '
+            python --version | grep -E "^Python 3\.12\."
+            node --version | grep -E "^v22\."
+            lighthouse --version | grep -Fx "13.7.0"
+            google-chrome --version
+          '
+
+      - name: Verify Chrome runs as webguard with sandbox active
+        timeout-minutes: 3
+        run: |
+          docker run --rm --entrypoint python "$IMAGE_NAME" -c '
+          import html
+          import re
+          import subprocess
+
+          uid = subprocess.check_output(["id", "-u"], text=True).strip()
+          assert uid != "0", f"Chrome test must run as non-root, got UID {uid}"
+          assert uid == "10001", f"Expected webguard UID 10001, got {uid}"
+
+          sandbox_helper = subprocess.run(
+              ["stat", "-c", "%u:%a", "/opt/google/chrome/chrome-sandbox"],
+              check=True, capture_output=True, text=True,
+          ).stdout.strip()
+          assert sandbox_helper == "0:4755", f"Unexpected Chrome sandbox helper ownership/mode: {sandbox_helper}"
+
+          command = ["/usr/bin/google-chrome", "--headless", "--disable-gpu", "--dump-dom", "chrome://sandbox/"]
+          assert not any("no-sandbox" in arg for arg in command), "Sandbox disabling flag must not be used"
+          result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=90)
+          page_text = html.unescape(re.sub(r"<[^>]+>", " ", result.stdout))
+          page_text = re.sub(r"\s+", " ", page_text)
+          print(page_text)
+          assert re.search(r"Seccomp-BPF(?: sandbox)?\W{0,20}Yes", page_text, re.I), "Chrome did not report its Seccomp-BPF sandbox as active"
+          assert re.search(r"(?:Namespace|SUID) sandbox\W{0,20}Yes", page_text, re.I), "Chrome did not report a namespace or SUID sandbox as active"
+          print("Chrome ran as UID 10001 and reported active sandbox layers.")
+          '
+
+      - name: Verify collected static files in the image
+        run: |
+          docker run --rm --entrypoint sh "$IMAGE_NAME" -ec '
+            test -s /app/staticfiles/staticfiles.json
+            test -d /app/staticfiles/admin
+            echo "WhiteNoise manifest and Django admin static assets are present."
+          '
+
+      - name: Run Django production deployment checks
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY="$SECRET_KEY" \
+            -e DEBUG="$DEBUG" \
+            -e ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e DB_SSL_REQUIRE="$DB_SSL_REQUIRE" \
+            "$IMAGE_NAME" python manage.py check --deploy
+
+      - name: Apply database migrations
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY="$SECRET_KEY" \
+            -e DEBUG="$DEBUG" \
+            -e ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e DB_SSL_REQUIRE="$DB_SSL_REQUIRE" \
+            "$IMAGE_NAME" python manage.py migrate --noinput
+
+      - name: Run complete Django test suite
+        timeout-minutes: 15
+        run: |
+          docker run --rm --network host \
+            -e SECRET_KEY="$SECRET_KEY" \
+            -e DEBUG="$DEBUG" \
+            -e ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e DB_SSL_REQUIRE="$DB_SSL_REQUIRE" \
+            "$IMAGE_NAME" python manage.py test
+
+      - name: Start backend from the built image
+        run: |
+          docker run --detach --network host --name webguard-backend-ci \
+            -e SECRET_KEY="$SECRET_KEY" \
+            -e DEBUG="$DEBUG" \
+            -e ALLOWED_HOSTS="$ALLOWED_HOSTS" \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e DB_SSL_REQUIRE="$DB_SSL_REQUIRE" \
+            "$IMAGE_NAME"
+
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/api/websites/ >/dev/null; then
+              echo "Backend API is responding."
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs webguard-backend-ci
+          exit 1
+
+      - name: Run real Lighthouse scan and verify saved report
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+
+          curl --fail --silent --show-error \
+            -H 'Content-Type: application/json' \
+            --data '{"url":"https://example.com"}' \
+            http://127.0.0.1:8000/api/websites/ >/dev/null
+
+          curl --fail --silent --show-error --max-time 480 \
+            -H 'Content-Type: application/json' \
+            --data '{"url":"https://example.com"}' \
+            http://127.0.0.1:8000/api/websites/scan/ \
+            --output "$RUNNER_TEMP/webguard-scan-response.json"
+
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          response_path = os.path.join(os.environ["RUNNER_TEMP"], "webguard-scan-response.json")
+          with open(response_path, encoding="utf-8") as scan_file:
+              scan = json.load(scan_file)
+
+          assert scan.get("scan_status") in {"complete", "partial"}, scan
+          performance = scan.get("performance")
+          accessibility = scan.get("accessibility")
+          assert isinstance(performance, dict) and "error" not in performance, performance
+          assert isinstance(accessibility, dict) and "error" not in accessibility, accessibility
+          performance_score = performance.get("performance_score")
+          accessibility_score = accessibility.get("accessibility_score")
+          assert isinstance(performance_score, int) and 0 <= performance_score <= 100, performance
+          assert isinstance(accessibility_score, int) and 0 <= accessibility_score <= 100, accessibility
+
+          report_id = scan.get("report_id")
+          assert isinstance(report_id, int), scan
+          detail_url = f"http://127.0.0.1:8000/api/scans/history/{report_id}/"
+          with urllib.request.urlopen(detail_url, timeout=30) as detail_response:
+              saved = json.load(detail_response)
+
+          saved_performance = saved.get("performance_results")
+          saved_accessibility = saved.get("accessibility_results")
+          assert isinstance(saved_performance, dict), saved
+          assert isinstance(saved_accessibility, dict), saved
+          assert saved_performance.get("performance_score") == performance_score, saved_performance
+          assert saved_accessibility.get("accessibility_score") == accessibility_score, saved_accessibility
+          assert saved_accessibility == accessibility, "Saved accessibility results differ from scan response"
+
+          print(f"Real scan status: {scan['scan_status']}")
+          print(f"Performance score returned and persisted: {performance_score}")
+          print(f"Accessibility score returned and persisted: {accessibility_score}")
+          print(f"Report ID: {report_id}")
+          PY
+
+      - name: Show backend logs if the job fails
+        if: failure()
+        run: docker logs webguard-backend-ci || true
+
+      - name: Stop backend container
+        if: always()
+        run: docker rm --force webguard-backend-ci || true

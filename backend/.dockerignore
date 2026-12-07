@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+*.sqlite3
+staticfiles/
+node_modules/
+.next/
+lighthouse-*.json
+*.log
